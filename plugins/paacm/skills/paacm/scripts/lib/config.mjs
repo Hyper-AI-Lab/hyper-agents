@@ -2,6 +2,7 @@
 import path from 'node:path'
 import { readJsonOrNull } from './fs.mjs'
 import { CASE_INSENSITIVE_FS, matchesAny } from './glob.mjs'
+import { DEV_PIN_RE } from './pin.mjs'
 
 export const CONFIG_PATH = '.agent/paacm.json'
 export const TIERS = ['quick', 'full', 'security']
@@ -86,6 +87,7 @@ export function validateConfig(config) {
       if ('tier' in g && !TIERS.includes(g.tier)) problems.push(`"gate.tier" must be one of ${TIERS.join(', ')}`)
       if ('deepTier' in g && !TIERS.includes(g.deepTier)) problems.push(`"gate.deepTier" must be one of ${TIERS.join(', ')}`)
       if ('retryCap' in g && !(Number.isInteger(g.retryCap) && g.retryCap >= 1 && g.retryCap <= 10)) problems.push('"gate.retryCap" must be an integer from 1 to 10')
+      if ('devPin' in g && (typeof g.devPin !== 'string' || !DEV_PIN_RE.test(g.devPin))) problems.push('"gate.devPin" must be an https or file URL, a #, and a 40-character commit')
     }
   }
   if ('checks' in config) {
