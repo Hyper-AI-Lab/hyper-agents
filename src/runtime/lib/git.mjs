@@ -52,6 +52,13 @@ export function commitExists(cwd, sha) {
   return git(cwd, ['cat-file', '-e', `${sha}^{commit}`], { allowFail: true }).ok
 }
 
+// The blob hash of a path at a commit, or null when the path is absent.
+export function blobHash(cwd, rev, rel) {
+  const r = git(cwd, ['rev-parse', '--verify', '--quiet', `${rev}:${rel}`], { allowFail: true })
+  const hash = r.ok ? r.stdout.trim() : ''
+  return hash || null
+}
+
 // Whether a repository-relative POSIX path existed in a commit.
 export function existsAt(cwd, sha, rel) {
   return git(cwd, ['cat-file', '-e', `${sha}:${rel}`], { allowFail: true }).ok

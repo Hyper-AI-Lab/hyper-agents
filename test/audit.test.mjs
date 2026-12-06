@@ -69,6 +69,80 @@ test('the audit tells configuration changed by a merge from the task’s own cha
   assert.match(runtime(dir, 'gate').stdout, /WARN protected configuration changed in this task, through a merge: \.github\/workflows\/merged\.yml/)
 })
 
+// A commit the gate fetches itself. Not origin/dev: the writer can make that ref.
+async function devPin(t, files) {
+  const dir = tempDir(t, 'paacm-pin-')
+  git(dir, 'init', '-q')
+  await writeFiles(dir, files)
+  git(dir, 'add', '-A')
+  git(dir, 'commit', '-q', '-m', 'pin')
+  const sha = git(dir, 'rev-parse', 'HEAD')
+  return `file://${dir}/.git#${sha}`
+}
+
+async function withPin(dir, pin) {
+  await writeFiles(dir, { '.agent/paacm.json': `${JSON.stringify({ gate: { devPin: pin } })}\n` })
+  commitAll(dir, 'pin the dev commit')
+}
+
+test('a test file taken from the pinned dev commit, and never touched by the task, is not a violation', async (t) => {
+  const dir = await repo(t, { files })
+  const main = git(dir, 'rev-parse', '--abbrev-ref', 'HEAD')
+  const pin = await devPin(t, { 'test/a.test.js': 'from-dev\n' })
+  await withPin(dir, pin)
+  assert.equal(runtime(dir, 'task', 'start', '--slug', 'p', '--route', 'STANDARD', '--summary', 'x').code, 0)
+  assert.equal(runtime(dir, 'task', 'approve-tests').code, 0)
+  await remoteWithDev(t, dir, main)({ 'test/a.test.js': 'from-dev\n' })
+  git(dir, 'merge', '-q', '--no-ff', '--no-edit', 'origin/dev')
+  const r = runtime(dir, 'gate')
+  assert.equal(r.code, 0, r.out)
+  assert.doesNotMatch(r.out, /PROTECTED test\/a\.test\.js/)
+})
+
+test('a test file the task itself changed stays a violation when it matches the pin', async (t) => {
+  const dir = await repo(t, { files })
+  const pin = await devPin(t, { 'test/a.test.js': 'from-dev\n' })
+  await withPin(dir, pin)
+  runtime(dir, 'task', 'start', '--slug', 'w', '--route', 'STANDARD', '--summary', 'x')
+  assert.equal(runtime(dir, 'task', 'approve-tests').code, 0)
+  await writeFiles(dir, { 'test/a.test.js': 'from-dev\n' })
+  commitAll(dir, 'task edit')
+  const r = runtime(dir, 'gate')
+  assert.equal(r.code, 4, r.out)
+  assert.match(r.out, /PROTECTED test\/a\.test\.js/)
+})
+
+test('origin/dev does not exempt a test file when the pin is missing or cannot be read', async (t) => {
+  const dir = await repo(t, { files })
+  const main = git(dir, 'rev-parse', '--abbrev-ref', 'HEAD')
+  runtime(dir, 'task', 'start', '--slug', 'n', '--route', 'STANDARD', '--summary', 'x')
+  assert.equal(runtime(dir, 'task', 'approve-tests').code, 0)
+  await remoteWithDev(t, dir, main)({ 'test/a.test.js': 'from-dev\n' })
+  git(dir, 'merge', '-q', '--no-edit', 'origin/dev')
+  const missing = runtime(dir, 'gate')
+  assert.equal(missing.code, 4, missing.out)
+  assert.match(missing.out, /PROTECTED test\/a\.test\.js/)
+
+  const unread = `file://${tempDir(t, 'paacm-absent-')}/no-such.git#${'a'.repeat(40)}`
+  await withPin(dir, unread)
+  const failed = runtime(dir, 'gate')
+  assert.equal(failed.code, 4, failed.out)
+  assert.match(failed.out, /PROTECTED test\/a\.test\.js/)
+})
+
+test('a test file that differs from the pinned dev commit stays a violation', async (t) => {
+  const dir = await repo(t, { files })
+  const main = git(dir, 'rev-parse', '--abbrev-ref', 'HEAD')
+  await withPin(dir, await devPin(t, { 'test/a.test.js': 'other\n' }))
+  runtime(dir, 'task', 'start', '--slug', 'd', '--route', 'STANDARD', '--summary', 'x')
+  assert.equal(runtime(dir, 'task', 'approve-tests').code, 0)
+  await remoteWithDev(t, dir, main)({ 'test/a.test.js': 'from-dev\n' })
+  git(dir, 'merge', '-q', '--no-edit', 'origin/dev')
+  const r = runtime(dir, 'gate')
+  assert.equal(r.code, 4, r.out)
+  assert.match(r.out, /PROTECTED test\/a\.test\.js/)
+})
+
 test('a merge cannot bring in a change to an approved test', async (t) => {
   const dir = await repo(t, { files })
   const main = git(dir, 'rev-parse', '--abbrev-ref', 'HEAD')
