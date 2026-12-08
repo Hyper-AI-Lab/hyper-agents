@@ -7,7 +7,7 @@ import path from 'node:path'
 
 export const GIT_BUFFER = 64 * 1024 * 1024
 
-export function git(cwd, args, { allowFail = false, input, env } = {}) {
+export function git(cwd, args, { allowFail = false, input, env, timeout } = {}) {
   const r = spawnSync('git', args, {
     cwd,
     encoding: 'utf8',
@@ -15,6 +15,8 @@ export function git(cwd, args, { allowFail = false, input, env } = {}) {
     env: env ? { ...process.env, ...env } : undefined,
     stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     maxBuffer: GIT_BUFFER,
+    timeout,
+    killSignal: 'SIGKILL',
   })
   if (r.error) {
     if (allowFail) return { ok: false, stdout: '', stderr: r.error.message, status: null }
@@ -121,6 +123,42 @@ export function ownChangesSince(cwd, base) {
     if (r.ok) for (const p of r.stdout.split('\0')) if (p !== '') own.add(p)
   }
   return own
+}
+
+// The paths among `paths` that the task changed itself since `base`, judged by
+// every commit between `base` and HEAD, on every parent, not by which remote
+// refs exist (the writer can make a remote-tracking ref). A commit that changed
+// a path counts as the task's unless its id is in `trusted`, the history of the
+// pinned dev commit, which the gate fetched itself. A merge counts only for a path
+// it resolved to bytes that none of its parents has. Uncommitted changes count.
+// When git cannot answer, the path is the task's: the audit stays strict.
+export function taskChangedPaths(cwd, base, paths, trusted) {
+  const own = new Set(uncommittedPaths(cwd))
+  for (const p of paths) {
+    if (own.has(p)) continue
+    if (changedByTask(cwd, base, p, trusted)) own.add(p)
+  }
+  return own
+}
+
+function changedByTask(cwd, base, p, trusted) {
+  const spec = `:(top,literal)${p}`
+  const log = (kind) => git(cwd, ['log', '--full-history', '--no-renames', kind, '--format=%H', `${base}..HEAD`, '--', spec], { allowFail: true })
+  const plain = log('--no-merges')
+  if (!plain.ok) return true
+  if (plain.stdout.split('\n').some((id) => id !== '' && !trusted.has(id))) return true
+  const merges = log('--merges')
+  if (!merges.ok) return true
+  return merges.stdout.split('\n').some((id) => id !== '' && !trusted.has(id) && resolvedToNewBytes(cwd, id, p))
+}
+
+function resolvedToNewBytes(cwd, merge, p) {
+  const parents = git(cwd, ['rev-list', '--parents', '-n', '1', merge], { allowFail: true })
+  if (!parents.ok) return true
+  const ids = parents.stdout.trim().split(' ').slice(1)
+  if (ids.length === 0) return true
+  const result = blobHash(cwd, merge, p)
+  return !ids.some((id) => blobHash(cwd, id, p) === result)
 }
 
 // The change from `base` to the working tree, committed, uncommitted and

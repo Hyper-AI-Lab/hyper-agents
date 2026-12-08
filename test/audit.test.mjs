@@ -4,6 +4,7 @@
 // report accounts for, and violations stay strict: a merge cannot bring in a
 // change to an approved test.
 import assert from 'node:assert/strict'
+import net from 'node:net'
 import path from 'node:path'
 import { test } from 'node:test'
 import { commitAll, git, read, repo, runtime, tempDir, writeFiles } from './helpers.mjs'
@@ -31,14 +32,18 @@ function remoteWithDev(t, dir, main) {
   git(dir, 'init', '-q', '--bare', remote)
   git(dir, 'remote', 'add', 'origin', remote)
   git(dir, 'switch', '-q', '-c', 'dev')
-  return async (changes) => {
+  const work = async (changes) => {
     await writeFiles(dir, changes)
-    commitAll(dir, 'dev work')
+    const sha = commitAll(dir, 'dev work')
     git(dir, 'push', '-q', 'origin', 'dev')
     git(dir, 'switch', '-q', main)
     git(dir, 'branch', '-q', '-D', 'dev')
     git(dir, 'fetch', '-q', 'origin')
+    return sha
   }
+  // The pin of a commit of that dev branch, as the team's pin names a commit of its dev.
+  work.pin = (sha) => `file://${remote}#${sha}`
+  return work
 }
 
 test('the audit tells configuration changed by a merge from the task’s own changes', async (t) => {
@@ -88,11 +93,10 @@ async function withPin(dir, pin) {
 test('a test file taken from the pinned dev commit, and never touched by the task, is not a violation', async (t) => {
   const dir = await repo(t, { files })
   const main = git(dir, 'rev-parse', '--abbrev-ref', 'HEAD')
-  const pin = await devPin(t, { 'test/a.test.js': 'from-dev\n' })
-  await withPin(dir, pin)
+  const dev = remoteWithDev(t, dir, main)
+  await withPin(dir, dev.pin(await dev({ 'test/a.test.js': 'from-dev\n' })))
   assert.equal(runtime(dir, 'task', 'start', '--slug', 'p', '--route', 'STANDARD', '--summary', 'x').code, 0)
   assert.equal(runtime(dir, 'task', 'approve-tests').code, 0)
-  await remoteWithDev(t, dir, main)({ 'test/a.test.js': 'from-dev\n' })
   git(dir, 'merge', '-q', '--no-ff', '--no-edit', 'origin/dev')
   const r = runtime(dir, 'gate')
   assert.equal(r.code, 0, r.out)
@@ -188,4 +192,98 @@ test('a remote-tracking ref the writer makes itself does not exempt its own chan
   const review = await read(dir, runtime(dir, 'task', 'review-input').stdout.trim())
   assert.match(review, /\.github\/workflows\/ci\.yml: protected configuration changed in this task/)
   assert.doesNotMatch(review, /reviewed there|not part of this change/)
+})
+
+// Review of the first pin version (Etienne, FUJI pull request 248). The first,
+// the third and the fourth failed before the fixes; the second keeps a case that
+// the old rule already refused.
+
+test('a change the writer made on another branch and merged without fast-forward stays a violation, with or without a remote-tracking ref', async (t) => {
+  const dir = await repo(t, { files })
+  const main = git(dir, 'rev-parse', '--abbrev-ref', 'HEAD')
+  const dev = remoteWithDev(t, dir, main)
+  await withPin(dir, dev.pin(await dev({ 'test/a.test.js': 'from-dev\n' })))
+  assert.equal(runtime(dir, 'task', 'start', '--slug', 'o', '--route', 'STANDARD', '--summary', 'x').code, 0)
+  assert.equal(runtime(dir, 'task', 'approve-tests').code, 0)
+  git(dir, 'switch', '-q', '-c', 'side')
+  await writeFiles(dir, { 'test/a.test.js': 'from-dev\n' })
+  const side = commitAll(dir, 'the same bytes as the pin, in the writer’s own commit')
+  git(dir, 'switch', '-q', main)
+  await writeFiles(dir, { 'src/a.js': 'own\n' })
+  commitAll(dir, 'own work')
+  git(dir, 'merge', '-q', '--no-ff', '--no-edit', 'side')
+  const local = runtime(dir, 'gate')
+  assert.equal(local.code, 4, local.out)
+  assert.match(local.out, /PROTECTED test\/a\.test\.js/)
+  git(dir, 'update-ref', 'refs/remotes/origin/side', side)
+  const pushed = runtime(dir, 'gate')
+  assert.equal(pushed.code, 4, pushed.out)
+  assert.match(pushed.out, /PROTECTED test\/a\.test\.js/)
+})
+
+test('a merge that resolves a test file to the pinned bytes, which neither parent has, stays a violation', async (t) => {
+  const dir = await repo(t, { files })
+  const main = git(dir, 'rev-parse', '--abbrev-ref', 'HEAD')
+  const clone = path.join(tempDir(t), 'dev')
+  git(dir, 'clone', '-q', dir, clone)
+  await writeFiles(clone, { 'test/a.test.js': 'mid\n' })
+  const earlier = commitAll(clone, 'dev work')
+  await writeFiles(clone, { 'test/a.test.js': 'from-dev\n' })
+  const pinned = commitAll(clone, 'dev work, the pinned one')
+  await withPin(dir, `file://${clone}/.git#${pinned}`)
+  assert.equal(runtime(dir, 'task', 'start', '--slug', 'e', '--route', 'STANDARD', '--summary', 'x').code, 0)
+  assert.equal(runtime(dir, 'task', 'approve-tests').code, 0)
+  git(dir, 'fetch', '-q', `file://${clone}/.git`, 'HEAD')
+  git(dir, 'merge', '-q', '--no-ff', '--no-commit', earlier)
+  await writeFiles(dir, { 'test/a.test.js': 'from-dev\n' })
+  commitAll(dir, `merge ${earlier.slice(0, 7)}, resolved to the pinned bytes`)
+  const r = runtime(dir, 'gate')
+  assert.equal(r.code, 4, r.out)
+  assert.match(r.out, /PROTECTED test\/a\.test\.js/)
+  assert.equal(git(dir, 'show', 'HEAD:test/a.test.js'), 'from-dev')
+})
+
+test('a pin host that never answers is given up on, and the rule stays strict', async (t) => {
+  const server = net.createServer(() => {})
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const before = process.env.PAACM_PIN_TIMEOUT_MS
+  process.env.PAACM_PIN_TIMEOUT_MS = '2000'
+  t.after(() => {
+    if (before === undefined) delete process.env.PAACM_PIN_TIMEOUT_MS
+    else process.env.PAACM_PIN_TIMEOUT_MS = before
+  })
+  const dir = await repo(t, { files })
+  const main = git(dir, 'rev-parse', '--abbrev-ref', 'HEAD')
+  await withPin(dir, `https://127.0.0.1:${server.address().port}/team/dev.git#${'b'.repeat(40)}`)
+  assert.equal(runtime(dir, 'task', 'start', '--slug', 't', '--route', 'STANDARD', '--summary', 'x').code, 0)
+  assert.equal(runtime(dir, 'task', 'approve-tests').code, 0)
+  await remoteWithDev(t, dir, main)({ 'test/a.test.js': 'from-dev\n' })
+  await writeFiles(dir, { 'src/a.js': 'own\n' })
+  commitAll(dir, 'own work, so that the merge is not a fast-forward')
+  git(dir, 'merge', '-q', '--no-ff', '--no-edit', 'origin/dev')
+  const started = Date.now()
+  const r = runtime(dir, 'gate')
+  assert.equal(r.code, 4, r.out)
+  assert.match(r.out, /PROTECTED test\/a\.test\.js/)
+  assert.ok(Date.now() - started < 30_000, `the gate took ${Date.now() - started} ms`)
+})
+
+test('approve-tests tells the human when the task changed gate.devPin, and says nothing when it did not', async (t) => {
+  const dir = await repo(t, { files })
+  const first = `file://${tempDir(t, 'paacm-first-')}/a.git#${'a'.repeat(40)}`
+  const second = `file://${tempDir(t, 'paacm-second-')}/b.git#${'b'.repeat(40)}`
+  await withPin(dir, first)
+  assert.equal(runtime(dir, 'task', 'start', '--slug', 'c', '--route', 'STANDARD', '--summary', 'x').code, 0)
+  const same = runtime(dir, 'task', 'approve-tests')
+  assert.equal(same.code, 0, same.out)
+  assert.doesNotMatch(same.out, /devPin/)
+
+  const other = await repo(t, { files })
+  await withPin(other, first)
+  assert.equal(runtime(other, 'task', 'start', '--slug', 'd', '--route', 'STANDARD', '--summary', 'x').code, 0)
+  await withPin(other, second)
+  const changed = runtime(other, 'task', 'approve-tests')
+  assert.equal(changed.code, 0, changed.out)
+  assert.match(changed.stdout, new RegExp(`NOTE: gate\\.devPin changed since the task started \\(was ${first.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}, now ${second.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\)`))
 })

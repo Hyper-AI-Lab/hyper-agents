@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased — The pinned dev commit, after the first review
+
+Etienne Auroux's review of the first pin version (the FUJI project's pull request 248) found five problems. Each fix is covered by a test in `test/audit.test.mjs` or `test/pin.test.mjs`; the first, third and fourth failed before it.
+
+- **Ownership comes from the pin, not from remote refs.** A test change the writer committed on another branch and merged without fast-forward counted as someone else's when a remote-tracking ref had the commit, and passed when its bytes were the pin's. A file now counts as the task's when any commit after the approval, on any parent, changed it, unless the commit is in the pinned commit's own history; a merge counts for a file it resolved to bytes neither parent has; when git cannot answer, the file is the task's.
+- **The human sees a changed pin.** `paacm task approve-tests` prints a NOTE when `gate.devPin` differs from the one at the task's start. A change after the approval was already a violation.
+- **A private repository can be read.** The fetch used an empty git configuration with no login, so on a private GitHub repository it always failed and the rule was always strict. A token from `PAACM_PIN_TOKEN` (else `GITHUB_TOKEN`, `GH_TOKEN`) is sent to `https://github.com/` only, through the environment.
+- **The fetch is small, and gives up.** It downloaded every file of the pinned commit's whole history (731 MB, 41 seconds, on the FUJI repository), but the audit needs only commit ids and file hashes; it now takes commits and trees (3.8 MB, 2 seconds). It had no timeout and could prompt. It now never prompts, is killed after 30 seconds (`PAACM_PIN_TIMEOUT_MS`), and drops a transfer slower than 1000 bytes a second for 10 seconds, so git's helper process ends too. A timeout is an unread pin: the rule stays strict.
+- **The temporary git configuration is made per fetch,** not written to a fixed file in the system's temporary folder when the module is loaded.
+
+Not changed: `ownChangesSince` still reads a git failure as no changes (it only sets the origin of a configuration warning); the pin may still be a `file` URL or any `https` host.
+
 ## 3.5.1 — Fixes from a team's upgrade
 
 Reviewing a team project's upgrade to 3.5.0 found these problems in the runtime. Each fix is covered by a test in `test/review-fixes.test.mjs` that failed before it.

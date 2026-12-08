@@ -18,6 +18,7 @@ import {
   approveTests,
   blockTask,
   currentTask,
+  devPinChange,
   finishTask,
   logProgress,
   reopenTests,
@@ -118,8 +119,11 @@ async function taskCommand(args, out, projectDir) {
     }
     case 'approve-tests': {
       if (rest.length) throw new UsageError('task approve-tests takes no arguments')
-      const state = await approveTests(projectDir, await loadConfig(projectDir))
+      const config = await loadConfig(projectDir)
+      const state = await approveTests(projectDir, config)
       out(`Tests approved at ${shortSha(state.testsApprovedAt)}; test files are now read-only for task ${state.id}.`)
+      const pinChange = devPinChange(projectDir, config, state)
+      if (pinChange) out(`NOTE: ${pinChange}`)
       if (state.status === 'implementing') {
         out(`Task ${state.id}: status implementing`)
         out(readNext(projectDir, PHASE_REFERENCES.implementing))

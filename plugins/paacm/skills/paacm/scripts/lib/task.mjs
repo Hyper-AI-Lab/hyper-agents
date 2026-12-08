@@ -6,7 +6,7 @@ import path from 'node:path'
 import { readJsonOrNull, readTextOrNull, stableJson, writeFileAtomic } from './fs.mjs'
 import { existsAt, GIT_BUFFER, generatedPaths, git, head, shortSha, uncommittedPaths, workingTreeDiff } from './git.mjs'
 import { auditTask } from './audit.mjs'
-import { isProtectedTest, loadConfig, tierAtLeast, tierForRoute } from './config.mjs'
+import { CONFIG_PATH, isProtectedTest, loadConfig, tierAtLeast, tierForRoute } from './config.mjs'
 import { readExtension, sectionOf } from './extensions.mjs'
 import { worktreeRoot } from './project.mjs'
 import { referencePath } from './references.mjs'
@@ -227,6 +227,29 @@ export async function logProgress(projectDir, text) {
   return state
 }
 
+// The gate.devPin the project had when the task started, or null.
+function devPinAtStart(projectDir, state) {
+  if (!state.baseCommit) return null
+  const r = git(projectDir, ['show', `${state.baseCommit}:${CONFIG_PATH}`], { allowFail: true })
+  if (!r.ok) return null
+  try {
+    const pin = JSON.parse(r.stdout)?.gate?.devPin
+    return typeof pin === 'string' && pin !== '' ? pin : null
+  } catch {
+    return null
+  }
+}
+
+// What the human should see when approving the tests: the audit lets a test file
+// match the bytes at the pinned commit, so a pin the task changed before the
+// approval has to be looked at. null when the pin is the one the task started with.
+export function devPinChange(projectDir, config, state) {
+  const now = (config.gate && config.gate.devPin) || null
+  const before = devPinAtStart(projectDir, state)
+  if (now === before) return null
+  return `gate.devPin changed since the task started (was ${before ?? 'none'}, now ${now ?? 'none'}). The audit lets a test file match the bytes at that commit, so check that it is a commit of the team's dev branch before approving.`
+}
+
 export async function approveTests(projectDir, config) {
   const state = await requireCurrent(projectDir)
   const sha = head(projectDir)
@@ -255,7 +278,8 @@ export async function approveTests(projectDir, config) {
   state.gateFailures = 0
   if (from === 'testing') state.status = 'implementing'
   await writeState(projectDir, state)
-  await appendProgress(projectDir, state.id, `tests approved at ${shortSha(sha)}${previous ? ` (previous baseline ${shortSha(previous)})` : ''}${from === 'testing' ? '; phase: testing → implementing' : ''}`)
+  const pinChange = devPinChange(projectDir, config, state)
+  await appendProgress(projectDir, state.id, `tests approved at ${shortSha(sha)}${previous ? ` (previous baseline ${shortSha(previous)})` : ''}${from === 'testing' ? '; phase: testing → implementing' : ''}${pinChange ? `; ${pinChange}` : ''}`)
   return state
 }
 
